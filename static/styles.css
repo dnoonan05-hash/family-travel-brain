@@ -253,6 +253,12 @@ details[open]>summary::after{content:"▴"}
 .fxrow{display:grid;grid-template-columns:70px 1fr;gap:10px;align-items:center}
 .review-item{display:flex;gap:12px;align-items:flex-start;padding:12px 0;border-top:1px solid var(--line);min-height:48px}
 .review-item input[type=checkbox]{width:26px;height:26px;margin-top:2px;flex:none;accent-color:var(--teal)}
+.review-loc{margin-top:8px;display:flex;flex-direction:column;gap:8px}
+.review-pin-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.review-addr{font-size:14px;color:var(--ink);line-height:1.35;overflow-wrap:break-word}
+.review-find{display:grid;grid-template-columns:1fr;gap:8px;align-items:center}
+.review-find input[type=text]{min-height:44px;font-size:15px;padding:8px 12px}
+.review-find .btn{min-height:44px;width:100%;padding:0 14px;font-size:15px}
 .empty{text-align:center;color:var(--muted);padding:26px 10px}
 .leaflet-container{font:inherit}
 .leaflet-top.leaflet-right{top:52px}

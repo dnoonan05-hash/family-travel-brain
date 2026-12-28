@@ -540,6 +540,45 @@ def review():
         return db.list_staging_imports(c, "pending")
 
 
+@app.post("/api/review/{rid}/items/{idx}/locate")
+async def review_locate_item(rid: int, idx: int, body: dict[str, Any] = Body(default={})):
+    query = str((body or {}).get("query") or "").strip()
+    if not query:
+        raise HTTPException(400, "Type a place name to search")
+    with db.db_session() as c:
+        rec = db.get_staging_import(c, rid)
+        if rec is None or rec["status"] != "pending":
+            raise HTTPException(404, "That review is no longer open")
+        if idx < 0 or idx >= len(rec["items"]):
+            raise HTTPException(404, "Item not found")
+
+    loc = await geocoder.geocode_place(query, force_refresh=bool((body or {}).get("force_refresh")))
+    if not loc:
+        raise HTTPException(404, "Couldn't find that spot — try adding the city or country")
+
+    with db.db_session() as c:
+        rec = db.get_staging_import(c, rid)
+        if rec is None or rec["status"] != "pending" or idx >= len(rec["items"]):
+            raise HTTPException(404, "That review is no longer open")
+        items = rec["items"]
+        item = dict(items[idx])
+        item["search_query"] = query
+        item["lat"] = loc["lat"]
+        item["lng"] = loc["lng"]
+        item["formatted_address"] = loc.get("formatted_address")
+        if loc.get("place_id"):
+            item["place_id"] = loc["place_id"]
+        else:
+            item.pop("place_id", None)
+        if loc.get("google_maps_uri"):
+            item["google_maps_uri"] = loc["google_maps_uri"]
+        else:
+            item.pop("google_maps_uri", None)
+        items[idx] = item
+        db.update_staging_items(c, rid, items)
+        return {"item": item, "provider": loc.get("provider"), "from_cache": loc.get("from_cache", False)}
+
+
 @app.post("/api/review/{rid}/save")
 def review_save(rid: int, body: dict[str, Any]):
     """Save checked items into a trip."""
@@ -574,6 +613,9 @@ def review_save(rid: int, body: dict[str, Any]):
                     "notes": " · ".join(notes) or None,
                     "lat": it.get("lat"),
                     "lng": it.get("lng"),
+                    "address": it.get("formatted_address") or it.get("address"),
+                    "place_id": it.get("place_id"),
+                    "google_maps_uri": it.get("google_maps_uri"),
                 },
             )
             n += 1

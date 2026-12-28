@@ -127,6 +127,17 @@ CREATE TABLE IF NOT EXISTS geocode_cache (
     city TEXT,
     PRIMARY KEY (lat_round, lng_round)
 );
+
+CREATE TABLE IF NOT EXISTS place_search_cache (
+    query_key TEXT PRIMARY KEY,
+    lat REAL,
+    lng REAL,
+    formatted_address TEXT,
+    place_id TEXT,
+    google_maps_uri TEXT,
+    provider TEXT,
+    updated_at TEXT
+);
 """
 
 
@@ -168,6 +179,9 @@ def init_db() -> None:
         _ensure_column(conn, "trips", "budget_min_aud", "REAL")
         _ensure_column(conn, "trips", "ideal_days_note", "TEXT")
         _ensure_column(conn, "shortlist_candidates", "match_headline", "TEXT")
+        _ensure_column(conn, "trip_items", "address", "TEXT")
+        _ensure_column(conn, "trip_items", "place_id", "TEXT")
+        _ensure_column(conn, "trip_items", "google_maps_uri", "TEXT")
         # Normalize legacy 0-10 seed scores to the 0-100 match percentage scale
         conn.execute(
             "UPDATE shortlist_candidates SET ai_score = ROUND(ai_score * 10) "
@@ -465,8 +479,8 @@ def create_trip_item(conn: sqlite3.Connection, trip_id: int, payload: dict[str, 
         """
         INSERT INTO trip_items (
             trip_id, category, name, rating, notes, do_differently_notes,
-            lat, lng, visit_date, confirmation_no, is_favorite
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            lat, lng, address, place_id, google_maps_uri, visit_date, confirmation_no, is_favorite
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             trip_id,
@@ -477,6 +491,9 @@ def create_trip_item(conn: sqlite3.Connection, trip_id: int, payload: dict[str, 
             payload.get("do_differently_notes") or None,
             payload.get("lat"),
             payload.get("lng"),
+            payload.get("address") or payload.get("formatted_address") or None,
+            payload.get("place_id") or None,
+            payload.get("google_maps_uri") or None,
             payload.get("visit_date") or None,
             payload.get("confirmation_no") or None,
             1 if payload.get("is_favorite") else 0,
@@ -506,6 +523,9 @@ def update_trip_item(conn: sqlite3.Connection, item_id: int, payload: dict[str, 
         "do_differently_notes",
         "lat",
         "lng",
+        "address",
+        "place_id",
+        "google_maps_uri",
         "visit_date",
         "confirmation_no",
     ]
@@ -843,6 +863,27 @@ def update_staging_status(conn: sqlite3.Connection, import_id: int, status: str)
     return cur.rowcount > 0
 
 
+def get_staging_import(conn: sqlite3.Connection, import_id: int) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM staging_imports WHERE id = ?", (import_id,)).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    try:
+        d["items"] = json.loads(d.get("parsed_payload") or "[]")
+    except (ValueError, TypeError):
+        d["items"] = []
+    d.pop("parsed_payload", None)
+    return d
+
+
+def update_staging_items(conn: sqlite3.Connection, import_id: int, items: list[dict[str, Any]]) -> bool:
+    cur = conn.execute(
+        "UPDATE staging_imports SET parsed_payload = ? WHERE id = ?",
+        (json.dumps(items), import_id),
+    )
+    return cur.rowcount > 0
+
+
 # ---------------------------------------------------------------------------
 # Map Pins Aggregator
 # ---------------------------------------------------------------------------
@@ -904,6 +945,8 @@ def get_map_pins(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 "tags": [dict(tr) for tr in tag_rows],
                 "lat": float(item["lat"]),
                 "lng": float(item["lng"]),
+                "address": item.get("address") or "",
+                "google_maps_uri": item.get("google_maps_uri") or "",
             }
         )
 
@@ -995,4 +1038,59 @@ def save_cached_geocode(
         "display_name": display_name,
         "country": country,
         "city": city,
+    }
+
+
+def _norm_query_key(query: str) -> str:
+    return " ".join(query.strip().lower().split())
+
+
+def get_cached_place_search(conn: sqlite3.Connection, query: str) -> dict[str, Any] | None:
+    key = _norm_query_key(query)
+    if not key:
+        return None
+    row = conn.execute(
+        "SELECT * FROM place_search_cache WHERE query_key = ?",
+        (key,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def save_cached_place_search(
+    conn: sqlite3.Connection,
+    query: str,
+    lat: float | None,
+    lng: float | None,
+    formatted_address: str | None,
+    place_id: str | None = None,
+    google_maps_uri: str | None = None,
+    provider: str = "nominatim",
+) -> dict[str, Any]:
+    key = _norm_query_key(query)
+    ts = now_iso()
+    conn.execute(
+        """
+        INSERT INTO place_search_cache (
+            query_key, lat, lng, formatted_address, place_id, google_maps_uri, provider, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(query_key) DO UPDATE SET
+            lat = excluded.lat,
+            lng = excluded.lng,
+            formatted_address = excluded.formatted_address,
+            place_id = excluded.place_id,
+            google_maps_uri = excluded.google_maps_uri,
+            provider = excluded.provider,
+            updated_at = excluded.updated_at
+        """,
+        (key, lat, lng, formatted_address, place_id, google_maps_uri, provider, ts),
+    )
+    return {
+        "query_key": key,
+        "lat": lat,
+        "lng": lng,
+        "formatted_address": formatted_address,
+        "place_id": place_id,
+        "google_maps_uri": google_maps_uri,
+        "provider": provider,
+        "updated_at": ts,
     }

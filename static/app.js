@@ -186,6 +186,8 @@ function openPin(p) {
     body = `<div class="row"><span class="badge ${col}">${esc(p.pin_label)}</span><span class="muted small">${esc(p.trip_title)}</span></div>
       <div style="font-size:24px;color:var(--amber)">${starsHtml(p.rating)}</div>
       ${p.tags.length ? `<div class="chips">${p.tags.map((t) => `<span class="chip plain">${esc(t.name)}</span>`).join("")}</div>` : ""}
+      ${p.address ? `<p class="muted small">📍 ${esc(p.address)}</p>` : ""}
+      ${p.google_maps_uri ? `<a class="link small" href="${esc(p.google_maps_uri)}" target="_blank" rel="noopener">Open in Maps ↗</a>` : ""}
       ${p.notes ? `<p>${esc(p.notes)}</p>` : ""}
       ${p.do_differently_notes ? `<div class="lovebox" style="background:#fff6e0"><b>Next time:</b> ${esc(p.do_differently_notes)}</div>` : ""}`;
   } else {
@@ -880,21 +882,91 @@ function reviewMeta(it) {
   if (it.confirmation_no) parts.push(`Ref ${it.confirmation_no}`);
   return esc(parts.join(" · "));
 }
+function reviewMapUrl(it) {
+  if (it.google_maps_uri) return it.google_maps_uri;
+  if (it.lat != null && it.lng != null) {
+    return `https://www.openstreetmap.org/?mlat=${encodeURIComponent(it.lat)}&mlon=${encodeURIComponent(it.lng)}#map=16/${encodeURIComponent(it.lat)}/${encodeURIComponent(it.lng)}`;
+  }
+  return "";
+}
+function reviewLocHtml(it, i) {
+  const hasPin = it.lat != null && it.lng != null;
+  const mapUrl = reviewMapUrl(it);
+  const queryVal = it.search_query || it.name || "";
+  const addr = it.formatted_address || it.address || "";
+  if (hasPin) {
+    return `<div class="review-pin-row">
+        <span class="badge green">📍 Pin found</span>
+        ${mapUrl ? `<a class="link small" style="min-height:auto;padding:2px 0" href="${esc(mapUrl)}" target="_blank" rel="noopener">Open in Maps ↗</a>` : ""}
+      </div>
+      ${addr ? `<div class="review-addr">${esc(addr)}</div>` : ""}
+      <details><summary style="min-height:36px;font-size:14px">Change pin</summary>
+        <div class="review-find" style="margin-top:4px">
+          <input type="text" data-loc-q="${i}" value="${esc(queryVal)}" placeholder="e.g., GM Boutique Hotel, Hanoi">
+          <button type="button" class="btn ghost" data-locate="${i}">Find on Map</button>
+        </div>
+      </details>`;
+  }
+  return `<div class="review-pin-row"><span class="badge amber">No pin yet</span></div>
+    <div class="review-find">
+      <input type="text" data-loc-q="${i}" value="${esc(queryVal)}" placeholder="e.g., GM Boutique Hotel, Hanoi">
+      <button type="button" class="btn ghost" data-locate="${i}">Find on Map</button>
+    </div>`;
+}
 function reviewCard(r) {
   const trips = state.allTrips || [];
   return `<div class="card" data-review="${r.id}"><h2>Quick Review (Check before saving)</h2>
     <p class="muted">From ${esc(r.raw_filename)}. Untick anything you don't want.</p>
-    ${r.items.map((it, i) => `<label class="review-item"><input type="checkbox" checked data-i="${i}"><div style="min-width:0"><b>${esc(it.name)}</b><div class="muted small">${reviewMeta(it)}</div>${it.notes ? `<div class="muted small">${esc(it.notes)}</div>` : ""}</div></label>`).join("")}
+    ${r.items.map((it, i) => `<div class="review-item">
+      <input type="checkbox" checked data-i="${i}" aria-label="Include ${esc(it.name)}">
+      <div style="min-width:0;flex:1">
+        <b>${esc(it.name)}</b>
+        <div class="muted small">${reviewMeta(it)}</div>
+        ${it.notes ? `<div class="muted small">${esc(it.notes)}</div>` : ""}
+        <div class="review-loc" data-loc-box="${i}">${reviewLocHtml(it, i)}</div>
+      </div>
+    </div>`).join("")}
     <label class="field">Add to which trip?<select data-trip>${trips.map((t) => `<option value="${t.id}">${esc(t.title)}</option>`).join("")}</select></label>
     <button class="btn block" data-ok>Save selected</button><button class="link danger" data-no>Throw away</button></div>`;
+}
+function wireReviewLocators(card, r) {
+  card.querySelectorAll("[data-locate]").forEach((btn) => {
+    btn.onclick = guard(async () => {
+      const idx = +btn.dataset.locate;
+      const input = card.querySelector(`[data-loc-q="${idx}"]`);
+      const q = input ? input.value.trim() : "";
+      if (!q) return toast("Type a place name first", true);
+      btn.disabled = true;
+      const origText = btn.textContent;
+      btn.textContent = "Finding…";
+      try {
+        const res = await api(`/review/${r.id}/items/${idx}/locate`, {
+          method: "POST",
+          body: { query: q, force_refresh: true }
+        });
+        r.items[idx] = res.item;
+        const box = card.querySelector(`[data-loc-box="${idx}"]`);
+        if (box) box.innerHTML = reviewLocHtml(res.item, idx);
+        wireReviewLocators(card, r);
+        toast("Pin found!");
+      } finally {
+        if (document.body.contains(btn)) {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      }
+    });
+  });
 }
 function wireReview(card) {
   const id = card.dataset.review;
   api("/review").then((all) => {
     const r = all.find((x) => String(x.id) === id); if (!r) return;
+    wireReviewLocators(card, r);
     card.querySelector("[data-ok]").onclick = guard(async () => {
       const items = [...card.querySelectorAll("[data-i]:checked")].map((c) => r.items[+c.dataset.i]);
       const res = await api(`/review/${id}/save`, { method: "POST", body: { trip_id: +card.querySelector("[data-trip]").value, items } });
+      state.fitted = false;
       toast(`Saved ${res.saved} item${res.saved === 1 ? "" : "s"}!`); loadMore();
     });
     card.querySelector("[data-no]").onclick = guard(async () => { await api(`/review/${id}/discard`, { method: "POST" }); loadMore(); });

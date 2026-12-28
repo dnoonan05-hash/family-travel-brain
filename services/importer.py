@@ -86,6 +86,22 @@ def _to_float(value: Any) -> float | None:
         return None
 
 
+_BOILERPLATE_SPLIT = re.compile(
+    r"\s+(?:[-–—|•]\s*|\()(?:deluxe|superior|standard|family|connecting|twin|king|queen|double|"
+    r"ocean|garden|pool|river|city|window|balcony|breakfast|half[- ]day|full[- ]day|private|shared|"
+    r"tour|transfer|pickup|check[- ]in|suite|room|villa|bure|incl|with)\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_search_query(name: str, category: str) -> str | None:
+    if category in ("flight", "transfer"):
+        return None
+    cleaned = _BOILERPLATE_SPLIT.split(name)[0].strip(" -–—,|()")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:120] if len(cleaned) >= 3 else None
+
+
 def normalize_draft(d: dict[str, Any]) -> dict[str, Any] | None:
     """Force any parsed row into the standard, validated draft shape."""
     name = re.sub(r"\s+", " ", str(d.get("name") or "")).strip()[:120]
@@ -99,17 +115,20 @@ def normalize_draft(d: dict[str, Any]) -> dict[str, Any] | None:
     if start and end and end < start:
         start, end = end, start
     conf = str(d.get("confirmation_no") or "").strip()[:40] or None
-    out = {
+    raw_query = re.sub(r"\s+", " ", str(d.get("search_query") or "")).strip()[:160]
+    search_query = raw_query or _clean_search_query(name, category)
+    out: dict[str, Any] = {
         "category": category,
         "name": name,
+        "search_query": search_query,
         "start_date": start,
         "end_date": end,
         "confirmation_no": conf,
         "notes": str(d.get("notes") or "").strip()[:400] or None,
         "cost_aud": _to_float(d.get("cost_aud")),
     }
-    for k in ("lat", "lng"):
-        if d.get(k) is not None:
+    for k in ("lat", "lng", "formatted_address", "place_id", "google_maps_uri"):
+        if d.get(k) is not None and d.get(k) != "":
             out[k] = d[k]
     return out
 
@@ -313,9 +332,20 @@ def basic_sheet_items(rows: list[list[str]], filename: str) -> list[dict[str, An
     for row in rows[1:MAX_ITEMS + 1]:
         rm = {headers[i]: row[i] for i in range(min(len(headers), len(row)))}
         name = pick(rm, "name", "resort", "hotel", "place", "activity", "item", "title") or (row[0] if row else "")
+        location_hint = ", ".join(
+            part for part in (
+                pick(rm, "search_query", "location", "address", "place"),
+                pick(rm, "city", "region"),
+                pick(rm, "country"),
+            ) if part
+        )
+        raw_sq = pick(rm, "search_query")
+        if not raw_sq and location_hint and pick(rm, "category", "type").lower() not in ("flight", "transfer"):
+            raw_sq = f"{_clean_search_query(name, _guess_category(name)) or name}, {location_hint}" if name and name.lower() not in location_hint.lower() else location_hint
         d = normalize_draft(
             {
                 "name": name,
+                "search_query": raw_sq or None,
                 "category": pick(rm, "category", "type"),
                 "start_date": _extract_date(pick(rm, "start_date", "start", "date", "check_in", "visit_date")),
                 "end_date": _extract_date(pick(rm, "end_date", "end", "check_out")),
@@ -342,6 +372,7 @@ def basic_sheet_items(rows: list[list[str]], filename: str) -> list[dict[str, An
 class _Draft(BaseModel):
     category: str
     name: str
+    search_query: str | None = None
     start_date: str | None = None
     end_date: str | None = None
     confirmation_no: str | None = None
@@ -358,6 +389,10 @@ def _prompt(text: str, filename: str, fx_rates: dict[str, float]) -> str:
         "(hotel stay, flight, transfer, restaurant, activity) with these fields:\n"
         '  category: one of "hotel","restaurant","activity","flight","transfer"\n'
         "  name: short plain-English name (e.g. the hotel or flight route)\n"
+        "  search_query: clean place lookup string for a map search (venue/hotel/attraction name + city + country), "
+        'stripping room types, bed configs, meal plans, and tour boilerplate '
+        '(e.g. "GM Boutique Hotel, Hanoi, Vietnam" instead of "GM Boutique hotel - Deluxe window connecting"). '
+        "For flights or generic transfers with no single venue, use null.\n"
         "  start_date / end_date: ISO YYYY-MM-DD, or null if unknown\n"
         "  confirmation_no: booking reference or null\n"
         "  notes: one short helpful line (room type, times, who), or null\n"
@@ -390,6 +425,36 @@ def _gemini_sync(text: str, filename: str, fx_rates: dict[str, float], model: st
     return [d for d in data if isinstance(d, dict)]
 
 
+MAX_BOOKING_GEOCODE_LOOKUPS = 15
+
+
+async def enrich_items_with_locations(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Resolve real coordinates and addresses for draft items (cached, skips items with coords)."""
+    budget = MAX_BOOKING_GEOCODE_LOOKUPS
+    for it in items:
+        if it.get("lat") is not None and it.get("lng") is not None:
+            continue
+        query = (it.get("search_query") or "").strip()
+        if not query:
+            continue
+        is_cached = geocoder.cached_search(query) is not None
+        if not is_cached:
+            if budget <= 0:
+                continue
+            budget -= 1
+        loc = await geocoder.geocode_place(query)
+        if not loc:
+            continue
+        it["lat"] = loc["lat"]
+        it["lng"] = loc["lng"]
+        it["formatted_address"] = loc.get("formatted_address")
+        if loc.get("place_id"):
+            it["place_id"] = loc["place_id"]
+        if loc.get("google_maps_uri"):
+            it["google_maps_uri"] = loc["google_maps_uri"]
+    return items
+
+
 async def parse_booking(
     path: Path, filename: str, ext: str, fx_rates: dict[str, float], model: str
 ) -> tuple[list[dict[str, Any]], bool, str | None]:
@@ -402,17 +467,21 @@ async def parse_booking(
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not text.strip():
-        return fallback(), False, "We couldn't find any readable text in that file."
+        items = await enrich_items_with_locations(fallback())
+        return items, False, "We couldn't find any readable text in that file."
     if not api_key:
-        return fallback(), False, "Smart reading is off (no key added), so this is a basic reading. Please double-check it."
+        items = await enrich_items_with_locations(fallback())
+        return items, False, "Smart reading is off (no key added), so this is a basic reading. Please double-check it."
 
     try:
         raw = await asyncio.to_thread(_gemini_sync, text, filename, fx_rates, model, api_key)
         items = [d for d in (normalize_draft(r) for r in raw[:MAX_ITEMS]) if d]
         if items:
+            items = await enrich_items_with_locations(items)
             return items, True, None
         warn = "Smart reading found nothing, so this is a basic reading."
     except Exception as exc:  # network, quota, bad model name, bad JSON...
         log.warning("Gemini import failed (%s): %s", type(exc).__name__, exc)
         warn = "Smart reading wasn't available just now, so this is a basic reading. Please double-check it."
-    return fallback(), False, warn
+    items = await enrich_items_with_locations(fallback())
+    return items, False, warn
