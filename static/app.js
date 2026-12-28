@@ -874,7 +874,9 @@ function kidRow(k) {
   return `<div class="kidrow kid" style="margin-bottom:10px"><label class="field">Name<input type="text" data-n value="${esc(k.name)}"></label><label class="field">Birthday<input type="date" data-b value="${esc(k.birthdate)}"></label></div>`;
 }
 function reviewMeta(it) {
-  const parts = [CATS[it.category] || "Activity"];
+  const parts = [];
+  if (it.day) parts.push(it.day);
+  parts.push(CATS[it.category] || "Activity");
   const start = it.start_date || it.visit_date;
   if (start && it.end_date && it.end_date !== start) parts.push(`${fmtDate(start)} – ${fmtDate(it.end_date)}`);
   else if (start) parts.push(fmtDate(start));

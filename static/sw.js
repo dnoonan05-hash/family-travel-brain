@@ -1,6 +1,6 @@
 // Offline-friendly service worker: caches app shell and read-only trip data so Trip Mode works without signal.
-const SHELL_CACHE = "ftb-shell-v3";
-const DATA_CACHE = "ftb-data-v3";
+const SHELL_CACHE = "ftb-shell-v4";
+const DATA_CACHE = "ftb-data-v4";
 const SHELL = ["/", "/static/styles.css", "/static/app.js", "/static/manifest.json", "/static/icon.svg"];
 const CACHEABLE_API = [
   "/api/trip-mode",

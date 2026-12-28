@@ -597,7 +597,11 @@ def review_save(rid: int, body: dict[str, Any]):
             cat = it.get("category")
             if cat not in ("hotel", "restaurant", "activity", "flight", "transfer"):
                 cat = "activity"
-            notes = [str(it["notes"]).strip()] if it.get("notes") else []
+            notes = []
+            if it.get("day"):
+                notes.append(str(it["day"]).strip())
+            if it.get("notes"):
+                notes.append(str(it["notes"]).strip())
             if it.get("end_date"):
                 notes.append(f"Until {it['end_date']}")
             if it.get("cost_aud") is not None:
